@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""
+asset_summary.py
+
+Reads a CSV of transactions and prints a per-asset summary:
+  - total transaction count
+  - average risk score
+  - count of high-risk transactions (risk score >= 80)
+
+Usage:
+    python3 asset_summary.py <path/to/transactions.csv>
+    python3 asset_summary.py <path/to/transactions.csv> --threshold 90
+
+The CSV is expected to contain at least an "asset" column and a "risk_score"
+column. Common variants of those names (Asset, riskScore, risk score, etc.)
+are accepted automatically, so the script works on exports that have been
+lightly reformatted.
+
+Rows with missing or non-numeric risk scores are skipped and counted; the
+script reports the skip count at the end instead of crashing, which is
+useful when a customer hands over a real-world export.
+"""
+
+  
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+
+HIGH_RISK_DEFAULT_THRESHOLD = 80
+
+# Accept the obvious column-name variants so the script doesn't fail on
+# minor formatting differences in the customer's export.
+ASSET_HEADER_CANDIDATES = ("asset", "Asset", "ASSET", "asset_symbol", "currency")
+RISK_HEADER_CANDIDATES = (
+    "risk_score",
+    "riskScore",
+    "RiskScore",
+    "risk score",
+    "Risk Score",
+    "score",
+)
+
+
+@dataclass
+class AssetStats:
+    count: int = 0
+    score_sum: float = 0.0
+    high_risk: int = 0
+    scores: list[float] = field(default_factory=list)  # kept for future extension
+
+    @property
+    def average_score(self) -> float:
+        return self.score_sum / self.count if self.count else 0.0
+
+
+def _pick_header(fieldnames: Iterable[str], candidates: Iterable[str]) -> str | None:
+    """Return the first candidate header that exists in the CSV (case-insensitive)."""
+    available = {name: name for name in fieldnames if name is not None}
+    available_lower = {name.lower(): name for name in available}
+    for candidate in candidates:
+        if candidate in available:
+            return available[candidate]
+        if candidate.lower() in available_lower:
+            return available_lower[candidate.lower()]
+    return None
+
+
+def summarize(csv_path: Path, threshold: int) -> tuple[dict[str, AssetStats], int]:
+    """Read the CSV and return (per-asset stats, number of skipped rows)."""
+    stats: dict[str, AssetStats] = defaultdict(AssetStats)
+    skipped = 0
+
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            raise ValueError("CSV appears to be empty or has no header row.")
+
+        asset_col = _pick_header(reader.fieldnames, ASSET_HEADER_CANDIDATES)
+        risk_col = _pick_header(reader.fieldnames, RISK_HEADER_CANDIDATES)
+
+        if asset_col is None or risk_col is None:
+            raise ValueError(
+                "CSV is missing required columns. "
+                f"Expected an asset column (one of: {ASSET_HEADER_CANDIDATES}) "
+                f"and a risk score column (one of: {RISK_HEADER_CANDIDATES}). "
+                f"Found columns: {reader.fieldnames}"
+            )
+
+        for row in reader:
+            asset_raw = (row.get(asset_col) or "").strip()
+            score_raw = (row.get(risk_col) or "").strip()
+
+            if not asset_raw or not score_raw:
+                skipped += 1
+                continue
+
+            try:
+                score = float(score_raw)
+            except ValueError:
+                skipped += 1
+                continue
+
+            asset = asset_raw.upper()
+            entry = stats[asset]
+            entry.count += 1
+            entry.score_sum += score
+            entry.scores.append(score)
+            if score >= threshold:
+                entry.high_risk += 1
+
+    return stats, skipped
+
+
+def print_report(stats: dict[str, AssetStats], threshold: int, skipped: int) -> None:
+    if not stats:
+        print("No transactions to summarize.")
+        if skipped:
+            print(f"(Skipped {skipped} row(s) with missing or invalid data.)")
+        return
+
+    for asset in sorted(stats):
+        entry = stats[asset]
+        print(f"Asset: {asset}")
+        print(f"  Transactions: {entry.count}")
+        print(f"  Average risk score: {entry.average_score:.1f}")
+        print(f"  High-risk transactions (>= {threshold}): {entry.high_risk}")
+        print()
+
+    if skipped:
+        print(f"(Skipped {skipped} row(s) with missing or invalid data.)")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Summarize a transaction CSV by asset.",
+    )
+    parser.add_argument(
+        "csv_path",
+        type=Path,
+        help="Path to the transactions CSV file.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=int,
+        default=HIGH_RISK_DEFAULT_THRESHOLD,
+        help=f"High-risk threshold (inclusive). Default: {HIGH_RISK_DEFAULT_THRESHOLD}.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    if not args.csv_path.exists():
+        print(f"Error: file not found: {args.csv_path}", file=sys.stderr)
+        return 2
+
+    try:
+        stats, skipped = summarize(args.csv_path, args.threshold)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print_report(stats, args.threshold, skipped)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
